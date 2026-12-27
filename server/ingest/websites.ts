@@ -8,13 +8,17 @@ const MAX_PAGE_BYTES = 1_500_000;
 const MAX_PAGES = 5;
 
 export type SiteProduct = {
+  /** Stable key for this business website. Same name on the site keeps the same key across scans. */
   key: string;
   name: string;
   description: string | null;
+  /** Normal price in cents when the page shows "was R229". */
   priceCents: number | null;
+  /** Discount price in cents when the page shows "now R129". */
   discountPriceCents: number | null;
   imageUrl: string | null;
   sourceUrl: string;
+  /** True when the page itself showed a was/now or percentage discount. */
   explicitDiscount: boolean;
 };
 
@@ -27,6 +31,10 @@ export type WebsiteScanResult = {
   skipped: boolean;
   note: string | null;
 };
+
+// ---------------------------------------------------------------------------
+// Safe fetching: only public http(s) hosts, limited size, short timeout
+// ---------------------------------------------------------------------------
 
 function isPrivateAddress(ip: string): boolean {
   if (isIP(ip) === 4) {
@@ -103,6 +111,10 @@ async function safeFetchText(rawUrl: string, opts: { accept: string; maxBytes: n
   throw new Error('The website redirected too many times.');
 }
 
+// ---------------------------------------------------------------------------
+// robots.txt
+// ---------------------------------------------------------------------------
+
 type RobotsRule = { allow: boolean; pattern: string };
 const robotsCache = new Map<string, { rules: RobotsRule[]; at: number }>();
 
@@ -172,6 +184,10 @@ async function robotsAllows(rawUrl: string): Promise<boolean> {
   }
   return best ? best.allow : true;
 }
+
+// ---------------------------------------------------------------------------
+// HTML helpers
+// ---------------------------------------------------------------------------
 
 function decodeEntities(value: string): string {
   return value
@@ -249,6 +265,7 @@ function toCents(value: unknown): number | null {
   return cents;
 }
 
+/** Parse "R1 299,50" / "1299.50" into cents. */
 function randStringToCents(raw: string): number | null {
   const cleaned = raw.replace(/\s/g, '').replace(/^R/i, '');
   let normalised = cleaned;
@@ -262,6 +279,14 @@ function randStringToCents(raw: string): number | null {
 }
 
 const RAND_TOKEN = String.raw`R\s?\d{1,3}(?:[ ,]\d{3})+(?:[.,]\d{2})?|R\s?\d{1,3}(?:[.,]\d{2})?|\d{1,3}(?:[ ,]\d{3})+(?:[.,]\d{2})?|\d{1,5}(?:[.,]\d{2})?`;
+
+// ---------------------------------------------------------------------------
+// JSON-LD (structured product, menu and business data)
+// ---------------------------------------------------------------------------
+
+type BusinessInfo = { phone: string | null; email: string | null; imageUrls: string[] };
+
+type JsonLdResult = { products: SiteProduct[]; info: BusinessInfo };
 
 function productKey(name: string): string {
   const digest = createHash('sha1').update(normalizeName(name)).digest('hex').slice(0, 16);
@@ -322,9 +347,9 @@ function addJsonLdProduct(products: SiteProduct[], nameRaw: unknown, description
   }
 }
 
-function parseJsonLd(html: string, pageUrl: string): { products: SiteProduct[]; info: { phone: string | null; email: string | null; imageUrls: string[] } } {
+function parseJsonLd(html: string, pageUrl: string): JsonLdResult {
   const products: SiteProduct[] = [];
-  const info = { phone: null as string | null, email: null as string | null, imageUrls: [] as string[] };
+  const info: BusinessInfo = { phone: null, email: null, imageUrls: [] };
   const scripts = html.matchAll(/<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
   const visited = new Set<unknown>();
 
@@ -351,6 +376,7 @@ function parseJsonLd(html: string, pageUrl: string): { products: SiteProduct[]; 
       const offered = obj.itemOffered as Record<string, unknown>;
       addJsonLdProduct(products, offered?.name ?? obj.name, offered?.description ?? obj.description, offered?.image ?? obj.image, obj, pageUrl);
     } else if (isOffer && obj.name && (obj.price !== undefined || obj.lowPrice !== undefined)) {
+      // OfferCatalog entries (for example a restaurant specials list) put the deal name and price directly on the Offer.
       addJsonLdProduct(products, obj.name, obj.description, obj.image, obj, pageUrl);
     }
     if (obj.itemListElement) walk(obj.itemListElement, depth + 1);
@@ -365,6 +391,7 @@ function parseJsonLd(html: string, pageUrl: string): { products: SiteProduct[]; 
       if (!info.email && typeof obj.email === 'string') info.email = cleanText(obj.email).replace(/^mailto:/i, '').slice(0, 120) || null;
       for (const image of (Array.isArray(obj.image) ? obj.image : [obj.image])) {
         const url = resolveHttpUrl(image, pageUrl);
+        // Some sites use placeholder references like "#logo" as their image. They are not pictures.
         if (url && !/[#]/.test(url) && !info.imageUrls.includes(url) && info.imageUrls.length < 3) info.imageUrls.push(url);
       }
     }
@@ -381,6 +408,10 @@ function parseJsonLd(html: string, pageUrl: string): { products: SiteProduct[]; 
   }
   return { products, info };
 }
+
+// ---------------------------------------------------------------------------
+// Deals written in plain page text ("was R229 now R129", "20% off")
+// ---------------------------------------------------------------------------
 
 const NAV_WORDS = /^(home|menu|about|contact|contact us|specials?|deals?|shop|products?|cart|basket|checkout|login|log in|sign in|register|search|read more|view all|view more|order online|book now|book a table|add to cart|next|previous|back|powered by|privacy policy|terms|terms and conditions|shipping|delivery|returns|faq|faqs|gallery|our story|reviews?)$/i;
 
@@ -411,10 +442,12 @@ function extractTextDeals(lines: string[], pageUrl: string, specialsPage: boolea
 
   const pushDeal = (nameRaw: string, price: number, discount: number) => {
     if (!(discount > 0) || !(price > 0) || discount >= price) return;
+    // Ignore implausible pairs (for example a phone number that looks like a price).
     if (price < 200 || price > 20_000_000) return;
     if (price > discount * 12) return;
     const name = cleanProductName(nameRaw);
     if (!looksLikeName(name)) return;
+    // Promo slogans such as "Take 2 get 20% off" or "Take 2 save R50" are not products.
     if (/\d\s*%|%\s*off\b|\bsave\s+R\d|\btake\s+\d+\b/i.test(name)) return;
     const key = productKey(name);
     if (seen.has(key)) return;
@@ -444,6 +477,7 @@ function extractTextDeals(lines: string[], pageUrl: string, specialsPage: boolea
     const prev = i - 1 >= 0 ? lines[i - 1] : '';
     if (!/R\s?\d|\d\s?%/.test(line)) continue;
 
+    // A specials page that shows the old price and the new price on separate lines, for example "R129" then "R229".
     if (specialsPage && onlyPrice.test(line) && next && onlyPrice.test(next)) {
       const discount = randStringToCents(line);
       const price = randStringToCents(next);
@@ -461,6 +495,7 @@ function extractTextDeals(lines: string[], pageUrl: string, specialsPage: boolea
       }
     }
 
+    // "Was R229 now R129" on one line (or split over two lines).
     const wasNow = /(?:was|normally|usual(?:ly)?|reg(?:ular)?|before|instead of)\s*:?\s*R?\s*(\d{1,3}(?:[ ,]\d{3})*(?:[.,]\d{2})?)\D{0,30}?(?:now|for only|only|at|just|sale)\s*:?\s*R\s*(\d{1,3}(?:[ ,]\d{3})*(?:[.,]\d{2})?)/i;
     let match = line.match(wasNow);
     let source = line;
@@ -483,6 +518,7 @@ function extractTextDeals(lines: string[], pageUrl: string, specialsPage: boolea
       }
     }
 
+    // "R129 (was R229)" / "R129, save R100" / "R129 down from R229"
     const nowWas = /R\s?(\d{1,3}(?:[ ,]\d{3})*(?:[.,]\d{2})?)\s*(?:\(|,|–|—|-)?\s*(?:was|normally|usual(?:ly)?|save|down from|instead of)\s*(?:R\s*)?(\d{1,3}(?:[ ,]\d{3})*(?:[.,]\d{2})?)/i;
     match = line.match(nowWas);
     if (match) {
@@ -496,10 +532,13 @@ function extractTextDeals(lines: string[], pageUrl: string, specialsPage: boolea
       }
     }
 
+    // "Save 20%" / "20% off" with a price on this or the next line.
     const pctMatch = line.match(/(\d{1,2})\s*%\s*(?:off|discount)|save\s+(?:up to\s+)?(\d{1,2})\s*%/i);
     if (pctMatch) {
       const pct = Number(pctMatch[1] ?? pctMatch[2]);
       if (pct >= 5 && pct <= 80) {
+        // The price must be on the same line, or on the next line when that line is only a price.
+        // Never borrow a price from a neighbouring product title (that mixes up two different offers).
         const priceLine = /R\s?\d/.test(line) ? line : onlyPrice.test(next) ? next : '';
         const priceMatch = priceLine ? priceLine.match(new RegExp(`R\\s?(${RAND_TOKEN})`, 'i')) : null;
         if (priceMatch) {
@@ -515,6 +554,10 @@ function extractTextDeals(lines: string[], pageUrl: string, specialsPage: boolea
   }
   return deals;
 }
+
+// ---------------------------------------------------------------------------
+// Page discovery and the scan itself
+// ---------------------------------------------------------------------------
 
 const SPECIAL_PAGE = /(special|deal|discount|offer|promo|sale|save)/i;
 const PRODUCT_PAGE = /(menu|product|shop|store|catalog|price|pricelist|order|eats|booking|services)/i;
