@@ -90,6 +90,9 @@ app.use('/api', (req, _res, next) => {
   if (!origin) return next();
   try {
     const host = new URL(origin).host;
+    // Behind a reverse proxy the public Host may arrive in X-Forwarded-Host while
+    // req.get('host') is the internal upstream address. Accept only the matching
+    // public host, the direct host, or the configured allow-list.
     const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
     if (host === req.get('host') || (forwardedHost && host === forwardedHost) || allowedHosts.has(host)) return next();
   } catch {
@@ -210,6 +213,8 @@ app.get('/api/home', (req, res) => {
     .prepare("SELECT city, COUNT(*) AS count FROM businesses WHERE status = 'approved' GROUP BY city")
     .all() as { city: string; count: number }[];
   const cityMap = new Map(cityCounts.map((c) => [c.city.toLowerCase(), c.count]));
+  // Category counts and the 3 closest stores follow the selected town, including the nearby-store fallback,
+  // so each card matches the results page.
   const categories = mapCategories().map((category) => {
     const result = runSearch({ q: '', category: category.slug, location: requestedLocation, limit: 3 });
     return {
@@ -698,6 +703,7 @@ app.get('/api/search/:id/results', (req, res) => {
   const filters = parseSearchQuery(req, row.query);
   const queryLat = optionalNumber(req.query.lat);
   const queryLng = optionalNumber(req.query.lng);
+  // A "near me" request can replace the stored coordinates for this view.
   filters.lat = queryLat !== null && queryLng !== null ? queryLat : context.lat ?? null;
   filters.lng = queryLat !== null && queryLng !== null ? queryLng : context.lng ?? null;
   if (filters.radiusKm === undefined) filters.radiusKm = context.radiusKm ?? null;
@@ -988,6 +994,7 @@ app.get('/api/businesses/:slug', (req, res) => {
       const now = nowIso();
       const title = 'FindIt got you a new viewer';
       const body = `Someone opened your listing “${row.name}” on FindIt.`;
+      // Refresh (or repeat visits) while a viewer message is unread keeps one message per listing.
       const unread = db
         .prepare("SELECT id FROM notifications WHERE business_id = ? AND kind = 'viewer' AND read_at IS NULL ORDER BY created_at DESC LIMIT 1")
         .get(row.id) as { id: string } | undefined;
@@ -1023,11 +1030,10 @@ app.get('/api/businesses/:slug', (req, res) => {
         .slice(0, 3)
     : [];
 
-  const hoursForOpen = hours.map((h) => ({ dayOfWeek: h.day_of_week, openTime: h.open_time, closeTime: h.close_time, closed: Boolean(h.closed) }));
+  const hoursForOpen = hours.map((h) => ({ dayOfWeek: h.day_of_week, openTime: h.open_time, closeTime: h.close_time, closed: h.closed }));
   res.json({
     business: {
       id: row.id,
-      ownerId: row.owner_id,
       name: row.name,
       slug: row.slug,
       description: row.description,
@@ -1053,89 +1059,1074 @@ app.get('/api/businesses/:slug', (req, res) => {
       isDemo: Boolean(row.is_demo),
       featured: Boolean(row.featured),
       status: row.status,
-      rejectionReason: row.rejection_reason,
+      rejectionReason: isOwner ? row.rejection_reason : null,
       viewCount: row.view_count,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       autoCollected: Boolean(row.auto_ingested),
-      lastCheckedAt: row.auto_ingested ? row.last_synced_at : null,
-      category: { id: row.category_id, slug: row.category_slug, name: row.category_name, icon: row.category_icon, color: row.category_color },
+      lastSyncedAt: row.last_synced_at,
+      category: { slug: row.category_slug, name: row.category_name, icon: row.category_icon, color: row.category_color },
+      ownerId: isOwner ? user?.id : undefined,
       ownerName: row.owner_name,
-      ratingAvg: row.rating_avg,
-      ratingCount: row.rating_count,
-      hours: hoursForOpen,
-      images: images.map((i) => ({ id: i.id, url: i.url, alt: i.alt })),
-      reviews,
+      isOwner,
+      hasOwner: Boolean(row.owner_id),
+      pendingClaim,
+      isOpenNow: isOpenAt(hoursForOpen),
+      rating: { average: row.rating_avg, count: row.rating_count, isExample: Boolean(row.is_demo) },
+      hours: hours.map((h) => ({ dayOfWeek: h.day_of_week, openTime: h.open_time, closeTime: h.close_time, closed: Boolean(h.closed) })),
+      images,
       services,
       products,
-      isOwner,
-      isAdmin,
-      favourited,
-      pendingClaim,
+      reviews,
       similar,
-      isOpenNow: isOpenAt(hoursForOpen),
+      favourited,
     },
   });
 });
 
+function listNotifications(userId: string) {
+  const rows = db
+    .prepare(
+      `SELECT n.id, n.kind, n.title, n.body, n.read_at, n.created_at, b.name AS business_name, b.slug AS business_slug
+       FROM notifications n JOIN businesses b ON b.id = n.business_id
+       WHERE n.user_id = ? OR b.owner_id = ? ORDER BY n.created_at DESC LIMIT 40`,
+    )
+    .all(userId, userId) as {
+    id: string;
+    kind: string;
+    title: string;
+    body: string;
+    read_at: string | null;
+    created_at: string;
+    business_name: string;
+    business_slug: string;
+  }[];
+  return rows.map((n) => ({
+    id: n.id,
+    kind: n.kind,
+    title: n.title,
+    body: n.body,
+    readAt: n.read_at,
+    createdAt: n.created_at,
+    business: { name: n.business_name, slug: n.business_slug },
+  }));
+}
+
+app.get('/api/notifications', requireAuth, (req, res) => {
+  const user = authedUser(req);
+  const notifications = listNotifications(user.id);
+  res.json({ notifications, unreadCount: notifications.filter((n) => !n.readAt).length });
+});
+
+app.post('/api/notifications/read-all', requireAuth, (req, res) => {
+  const user = authedUser(req);
+  db.prepare(
+    `UPDATE notifications SET read_at = ? WHERE read_at IS NULL AND (user_id = ? OR business_id IN (SELECT id FROM businesses WHERE owner_id = ?))`,
+  ).run(nowIso(), user.id, user.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/notifications/:id/read', requireAuth, (req, res) => {
+  const user = authedUser(req);
+  const row = db
+    .prepare(
+      `SELECT n.id, n.read_at FROM notifications n JOIN businesses b ON b.id = n.business_id WHERE n.id = ? AND (n.user_id = ? OR b.owner_id = ?)`,
+    )
+    .get(req.params.id, user.id, user.id) as { id: string; read_at: string | null } | undefined;
+  if (!row) throw new HttpError(404, 'NOT_FOUND', 'Notification not found.');
+  if (!row.read_at) db.prepare('UPDATE notifications SET read_at = ? WHERE id = ?').run(nowIso(), row.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/businesses/:slug/events', (req, res) => {
+  const body = parseBody(z.object({ type: z.enum(['contact', 'website', 'directions']) }), req.body);
+  const business = db.prepare("SELECT id FROM businesses WHERE slug = ? AND status = 'approved'").get(req.params.slug) as { id: string } | undefined;
+  if (!business) throw new HttpError(404, 'NOT_FOUND', 'That listing is not available.');
+  db.prepare('INSERT INTO business_events (id, business_id, event_type, created_at) VALUES (?, ?, ?, ?)').run(randomUUID(), business.id, body.type, nowIso());
+  res.json({ ok: true });
+});
+
+app.post(
+  '/api/businesses/:slug/reviews',
+  requireAuth,
+  contentLimiter,
+  asyncHandler(async (req, res) => {
+    const user = authedUser(req);
+    const body = parseBody(z.object({ rating: z.number().int().min(1).max(5), body: z.string().trim().min(10, 'Write at least 10 characters.').max(1500) }), req.body);
+    const business = db.prepare('SELECT id, owner_id, is_demo, status FROM businesses WHERE slug = ?').get(req.params.slug) as
+      | { id: string; owner_id: string | null; is_demo: number; status: string }
+      | undefined;
+    if (!business || business.status !== 'approved') throw new HttpError(404, 'NOT_FOUND', 'That listing is not available.');
+    if (business.is_demo) throw new HttpError(400, 'DEMO_LISTING', 'Example listings are illustrations and cannot receive new reviews.');
+    if (business.owner_id === user.id) throw new HttpError(400, 'OWN_LISTING', 'You cannot review your own business.');
+    const existing = db.prepare('SELECT id FROM reviews WHERE business_id = ? AND user_id = ?').get(business.id, user.id);
+    if (existing) throw new HttpError(409, 'REVIEW_EXISTS', 'You have already reviewed this business.');
+    const id = randomUUID();
+    const now = nowIso();
+    db.prepare("INSERT INTO reviews (id, business_id, user_id, rating, body, status, is_demo, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'published', 0, ?, ?)").run(
+      id,
+      business.id,
+      user.id,
+      body.rating,
+      body.body,
+      now,
+      now,
+    );
+    const review = listReviews(business.id).find((r) => r.id === id);
+    res.status(201).json({ review });
+  }),
+);
+
+app.post(
+  '/api/reviews/:id/respond',
+  requireAuth,
+  contentLimiter,
+  asyncHandler(async (req, res) => {
+    const user = authedUser(req);
+    const body = parseBody(z.object({ body: z.string().trim().min(5, 'Write a short response.').max(1000) }), req.body);
+    const review = db
+      .prepare(
+        `SELECT r.id, r.business_id, b.owner_id FROM reviews r JOIN businesses b ON b.id = r.business_id WHERE r.id = ? AND r.status = 'published'`,
+      )
+      .get(req.params.id) as { id: string; business_id: string; owner_id: string | null } | undefined;
+    if (!review) throw new HttpError(404, 'NOT_FOUND', 'Review not found.');
+    if (review.owner_id !== user.id) throw new HttpError(403, 'NOT_OWNER', 'Only the business owner can respond to this review.');
+    const now = nowIso();
+    db.prepare('UPDATE reviews SET owner_response = ?, owner_response_at = ?, updated_at = ? WHERE id = ?').run(body.body, now, now, review.id);
+    res.json({ review: listReviews(review.business_id).find((r) => r.id === review.id) });
+  }),
+);
+
+app.post(
+  '/api/businesses/:slug/claim',
+  requireAuth,
+  contentLimiter,
+  asyncHandler(async (req, res) => {
+    const user = authedUser(req);
+    const body = parseBody(z.object({ evidence: z.string().trim().min(10, 'Tell us how you can prove ownership.').max(1000) }), req.body);
+    const business = db.prepare("SELECT id, owner_id, name FROM businesses WHERE slug = ? AND status = 'approved'").get(req.params.slug) as
+      | { id: string; owner_id: string | null; name: string }
+      | undefined;
+    if (!business) throw new HttpError(404, 'NOT_FOUND', 'That listing is not available.');
+    if (business.owner_id) throw new HttpError(409, 'ALREADY_OWNED', 'This listing is already managed by a verified owner.');
+    const pending = db
+      .prepare("SELECT id FROM business_claims WHERE business_id = ? AND user_id = ? AND status = 'pending'")
+      .get(business.id, user.id);
+    if (pending) throw new HttpError(409, 'CLAIM_PENDING', 'You already have an ownership claim waiting for review.');
+    const id = randomUUID();
+    db.prepare("INSERT INTO business_claims (id, business_id, user_id, evidence, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)").run(
+      id,
+      business.id,
+      user.id,
+      body.evidence,
+      nowIso(),
+    );
+    res.status(201).json({ claim: { id, status: 'pending' } });
+  }),
+);
+
 // ---------------------------------------------------------------------------
-// Billing and premium
+// Reports
+// ---------------------------------------------------------------------------
+
+const REPORT_TYPES = ['business', 'review', 'request', 'request_response'] as const;
+
+app.post(
+  '/api/reports',
+  requireAuth,
+  contentLimiter,
+  asyncHandler(async (req, res) => {
+    const user = authedUser(req);
+    const body = parseBody(
+      z.object({
+        targetType: z.enum(REPORT_TYPES),
+        targetId: z.string().min(1).max(80),
+        reason: z.string().trim().min(3).max(100),
+        details: z.string().trim().max(1000).optional().default(''),
+      }),
+      req.body,
+    );
+    const table = { business: 'businesses', review: 'reviews', request: 'community_requests', request_response: 'request_responses' }[body.targetType];
+    const target = db.prepare(`SELECT id FROM ${table} WHERE id = ?`).get(body.targetId);
+    if (!target) throw new HttpError(404, 'NOT_FOUND', 'The item you reported no longer exists.');
+    const duplicate = db
+      .prepare("SELECT id FROM reports WHERE reporter_id = ? AND target_type = ? AND target_id = ? AND status = 'open'")
+      .get(user.id, body.targetType, body.targetId);
+    if (duplicate) throw new HttpError(409, 'REPORT_EXISTS', 'You already reported this item. Our moderators will review it.');
+    db.prepare('INSERT INTO reports (id, reporter_id, target_type, target_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      randomUUID(),
+      user.id,
+      body.targetType,
+      body.targetId,
+      body.reason,
+      body.details || null,
+      'open',
+      nowIso(),
+    );
+    res.status(201).json({ ok: true });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Community request board
+// ---------------------------------------------------------------------------
+
+function requestStatusFilter(value: unknown): string[] {
+  if (value === 'closed') return ['closed', 'resolved'];
+  if (value === 'all') return ['open', 'answered', 'resolved', 'closed'];
+  return ['open', 'answered'];
+}
+
+app.get('/api/requests', (req, res) => {
+  const user = getAuthUser(req);
+  const page = clampInt(req.query.page, 1, 500, 1);
+  const limit = clampInt(req.query.limit, 1, 24, 9);
+  const statusFilter = requestStatusFilter(req.query.status);
+  const category = typeof req.query.category === 'string' ? req.query.category : '';
+  const where: string[] = [`r.status IN (${statusFilter.map(() => '?').join(',')})`];
+  const params: unknown[] = [...statusFilter];
+  if (category) {
+    where.push('c.slug = ?');
+    params.push(category);
+  }
+  const total = (
+    db
+      .prepare(`SELECT COUNT(*) AS c FROM community_requests r LEFT JOIN categories c ON c.id = r.category_id WHERE ${where.join(' AND ')}`)
+      .get(...params) as { c: number }
+  ).c;
+  const rows = db
+    .prepare(
+      `SELECT r.id, r.title, r.description, r.city, r.suburb, r.status, r.is_demo, r.created_at, r.updated_at, r.user_id,
+              u.name AS author_name, u.avatar_color AS author_color, c.name AS category_name, c.slug AS category_slug,
+              c.icon AS category_icon, c.color AS category_color,
+              (SELECT COUNT(*) FROM request_responses rr WHERE rr.request_id = r.id AND rr.status = 'published') AS response_count
+       FROM community_requests r JOIN users u ON u.id = r.user_id LEFT JOIN categories c ON c.id = r.category_id
+       WHERE ${where.join(' AND ')} ORDER BY CASE r.status WHEN 'open' THEN 0 WHEN 'answered' THEN 1 ELSE 2 END, r.created_at DESC
+       LIMIT ? OFFSET ?`,
+    )
+    .all(...params, limit, (page - 1) * limit) as {
+    id: string;
+    title: string;
+    description: string;
+    city: string;
+    suburb: string | null;
+    status: string;
+    is_demo: number;
+    created_at: string;
+    updated_at: string;
+    user_id: string;
+    author_name: string;
+    author_color: string;
+    category_name: string | null;
+    category_slug: string | null;
+    category_icon: string | null;
+    category_color: string | null;
+    response_count: number;
+  }[];
+  res.json({
+    requests: rows.map((r) => ({
+      id: r.id,
+      title: r.title,
+      description: r.description,
+      city: r.city,
+      suburb: r.suburb,
+      status: r.status,
+      isExample: Boolean(r.is_demo),
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      author: { name: r.author_name, color: r.author_color },
+      isOwner: Boolean(user && user.id === r.user_id),
+      category: r.category_slug ? { slug: r.category_slug, name: r.category_name, icon: r.category_icon, color: r.category_color } : null,
+      responseCount: r.response_count,
+    })),
+    total,
+    page,
+    limit,
+    totalPages: Math.max(1, Math.ceil(total / limit)),
+  });
+});
+
+app.post(
+  '/api/requests',
+  requireAuth,
+  contentLimiter,
+  asyncHandler(async (req, res) => {
+    const user = authedUser(req);
+    const body = parseBody(
+      z.object({
+        title: z.string().trim().min(8, 'Use at least 8 characters in the title.').max(120),
+        description: z.string().trim().min(20, 'Add a little more detail (at least 20 characters).').max(2000),
+        category: z.string().trim().max(80).optional().default(''),
+        city: z.string().trim().min(2, 'Choose a city.').max(80),
+        suburb: z.string().trim().max(80).optional().default(''),
+      }),
+      req.body,
+    );
+    const recent = db
+      .prepare("SELECT COUNT(*) AS c FROM community_requests WHERE user_id = ? AND created_at > datetime('now', '-1 day')")
+      .get(user.id) as { c: number };
+    if (recent.c >= 5) throw new HttpError(429, 'REQUEST_LIMIT', 'You can post up to 5 requests per day. Please try again tomorrow.');
+    const duplicate = db
+      .prepare("SELECT id FROM community_requests WHERE user_id = ? AND lower(title) = lower(?) AND created_at > datetime('now', '-7 days')")
+      .get(user.id, body.title);
+    if (duplicate) throw new HttpError(409, 'DUPLICATE_REQUEST', 'You already posted a request with this title recently.');
+    let categoryId: string | null = null;
+    if (body.category) {
+      const cat = db.prepare('SELECT id FROM categories WHERE slug = ?').get(body.category) as { id: string } | undefined;
+      if (!cat) throw new HttpError(400, 'VALIDATION_ERROR', 'Choose a valid category.');
+      categoryId = cat.id;
+    }
+    const id = randomUUID();
+    const now = nowIso();
+    db.prepare(
+      "INSERT INTO community_requests (id, user_id, title, description, category_id, city, suburb, status, is_demo, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 0, ?, ?)",
+    ).run(id, user.id, body.title, body.description, categoryId, body.city, body.suburb || null, now, now);
+    res.status(201).json({ id });
+  }),
+);
+
+app.get('/api/requests/:id', (req, res) => {
+  const user = getAuthUser(req);
+  const row = db
+    .prepare(
+      `SELECT r.id, r.title, r.description, r.city, r.suburb, r.status, r.is_demo, r.created_at, r.updated_at, r.user_id,
+              u.name AS author_name, u.avatar_color AS author_color, c.name AS category_name, c.slug AS category_slug,
+              c.icon AS category_icon, c.color AS category_color
+       FROM community_requests r JOIN users u ON u.id = r.user_id LEFT JOIN categories c ON c.id = r.category_id WHERE r.id = ?`,
+    )
+    .get(req.params.id) as
+    | {
+        id: string;
+        title: string;
+        description: string;
+        city: string;
+        suburb: string | null;
+        status: string;
+        is_demo: number;
+        created_at: string;
+        updated_at: string;
+        user_id: string;
+        author_name: string;
+        author_color: string;
+        category_name: string | null;
+        category_slug: string | null;
+        category_icon: string | null;
+        category_color: string | null;
+      }
+    | undefined;
+  if (!row) throw new HttpError(404, 'NOT_FOUND', 'That request could not be found.');
+  const responses = db
+    .prepare(
+      `SELECT rr.id, rr.body, rr.created_at, rr.user_id, rr.business_id, u.name AS author_name, u.avatar_color AS author_color,
+              b.name AS business_name, b.slug AS business_slug
+       FROM request_responses rr JOIN users u ON u.id = rr.user_id LEFT JOIN businesses b ON b.id = rr.business_id
+       WHERE rr.request_id = ? AND rr.status = 'published' ORDER BY rr.created_at ASC`,
+    )
+    .all(row.id) as {
+    id: string;
+    body: string;
+    created_at: string;
+    user_id: string;
+    business_id: string | null;
+    author_name: string;
+    author_color: string;
+    business_name: string | null;
+    business_slug: string | null;
+  }[];
+  const isOwner = Boolean(user && user.id === row.user_id);
+  res.json({
+    request: {
+      id: row.id,
+      title: row.title,
+      description: row.description,
+      city: row.city,
+      suburb: row.suburb,
+      status: row.status,
+      isExample: Boolean(row.is_demo),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      author: { name: row.author_name, color: row.author_color },
+      isOwner,
+      canRespond: Boolean(user && !isOwner && !row.is_demo && !['closed', 'resolved'].includes(row.status)),
+      category: row.category_slug ? { slug: row.category_slug, name: row.category_name, icon: row.category_icon, color: row.category_color } : null,
+      responses: responses.map((rr) => ({
+        id: rr.id,
+        body: rr.body,
+        createdAt: rr.created_at,
+        isExample: Boolean(row.is_demo),
+        author: { name: rr.author_name, color: rr.author_color },
+        business: rr.business_slug ? { name: rr.business_name, slug: rr.business_slug } : null,
+        isMine: Boolean(user && user.id === rr.user_id),
+      })),
+    },
+  });
+});
+
+app.post(
+  '/api/requests/:id/responses',
+  requireAuth,
+  contentLimiter,
+  asyncHandler(async (req, res) => {
+    const user = authedUser(req);
+    const body = parseBody(z.object({ body: z.string().trim().min(10, 'Write at least 10 characters.').max(1000) }), req.body);
+    const request = db.prepare('SELECT id, user_id, status, is_demo FROM community_requests WHERE id = ?').get(req.params.id) as
+          | { id: string; user_id: string; status: string; is_demo: number }
+    | undefined;
+    if (!request) throw new HttpError(404, 'NOT_FOUND', 'That request could not be found.');
+    if (request.is_demo) throw new HttpError(400, 'DEMO_REQUEST', 'Example requests are illustrations and cannot receive new replies.');
+    if (request.user_id === user.id) throw new HttpError(400, 'OWN_REQUEST', 'You cannot respond to your own request. You can close it when it is solved.');
+    if (['closed', 'resolved'].includes(request.status)) throw new HttpError(400, 'REQUEST_CLOSED', 'This request is closed and no longer accepts responses.');
+    const existingCount = (
+      db.prepare('SELECT COUNT(*) AS c FROM request_responses WHERE request_id = ? AND user_id = ?').get(request.id, user.id) as { c: number }
+    ).c;
+    if (existingCount >= 5) throw new HttpError(429, 'RESPONSE_LIMIT', 'You have already replied 5 times to this request.');
+    const recent = db
+      .prepare("SELECT COUNT(*) AS c FROM request_responses WHERE user_id = ? AND created_at > datetime('now', '-1 hour')")
+      .get(user.id) as { c: number };
+    if (recent.c >= 20) throw new HttpError(429, 'RATE_LIMITED', 'You are replying too quickly. Please try again later.');
+    const duplicate = db
+      .prepare('SELECT id FROM request_responses WHERE request_id = ? AND user_id = ? AND lower(body) = lower(?)')
+      .get(request.id, user.id, body.body);
+    if (duplicate) throw new HttpError(409, 'DUPLICATE_RESPONSE', 'You already posted that response.');
+    const now = nowIso();
+    db.transaction(() => {
+      db.prepare("INSERT INTO request_responses (id, request_id, user_id, business_id, body, status, created_at) VALUES (?, ?, ?, NULL, ?, 'published', ?)").run(
+        randomUUID(),
+        request.id,
+        user.id,
+        body.body,
+        now,
+      );
+      if (request.status === 'open') db.prepare("UPDATE community_requests SET status = 'answered', updated_at = ? WHERE id = ?").run(now, request.id);
+    })();
+    res.status(201).json({ ok: true });
+  }),
+);
+
+app.patch(
+  '/api/requests/:id',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const user = authedUser(req);
+    const body = parseBody(z.object({ status: z.enum(['open', 'closed', 'resolved']) }), req.body);
+    const request = db.prepare('SELECT id, user_id FROM community_requests WHERE id = ?').get(req.params.id) as { id: string; user_id: string } | undefined;
+    if (!request) throw new HttpError(404, 'NOT_FOUND', 'That request could not be found.');
+    if (request.user_id !== user.id) throw new HttpError(403, 'NOT_OWNER', 'Only the person who posted this request can change its status.');
+    db.prepare('UPDATE community_requests SET status = ?, updated_at = ? WHERE id = ?').run(body.status, nowIso(), request.id);
+    res.json({ ok: true, status: body.status });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Business owner tools
+// ---------------------------------------------------------------------------
+
+const optionalUrlField = z
+  .string()
+  .trim()
+  .max(300)
+  .optional()
+  .default('')
+  .transform((value, ctx) => {
+    if (!value) return '';
+    let candidate = value;
+    if (!/^https?:\/\//i.test(candidate)) candidate = `https://${candidate}`;
+    try {
+      const url = new URL(candidate);
+      if (!['http:', 'https:'].includes(url.protocol)) throw new Error('bad protocol');
+      return url.toString();
+    } catch {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Enter a valid web address.' });
+      return z.NEVER;
+    }
+  });
+
+const businessFormSchema = z.object({
+  name: z.string().trim().min(2, 'Enter the business name.').max(100),
+  category: z.string().trim().min(1, 'Choose a category.'),
+  description: z.string().trim().min(30, 'Write at least 30 characters about the business.').max(3000),
+  address: z.string().trim().min(5, 'Enter the physical address.').max(200),
+  province: z.enum(PROVINCES as [string, ...string[]]),
+  city: z.string().trim().min(2, 'Choose a city.').max(80),
+  suburb: z.string().trim().max(80).optional().default(''),
+  postal_code: z.string().trim().max(10).optional().default(''),
+  phone: z.string().trim().min(7, 'Enter a contact number.').max(30).regex(/^[0-9+()\s-]+$/, 'Enter a valid contact number.'),
+  email: z.string().trim().email('Enter a valid business email.').max(160),
+  website: optionalUrlField,
+  instagram: optionalUrlField,
+  facebook: optionalUrlField,
+  whatsapp: optionalUrlField,
+  price_range: z.coerce.number().int().min(1).max(3).default(2),
+});
+
+type ParsedBusinessForm = z.infer<typeof businessFormSchema> & {
+  hours: { dayOfWeek: number; openTime: string | null; closeTime: string | null; closed: boolean }[];
+  services: string[];
+  products: {
+    name: string;
+    description: string;
+    priceCents: number | null;
+    discountPriceCents: number | null;
+    imageUrl: string | null;
+    sourceUrl: string | null;
+  }[];
+};
+
+function parseBusinessForm(req: Request): ParsedBusinessForm {
+  const base = parseBody(businessFormSchema, req.body);
+  let hoursRaw: unknown;
+  try {
+    hoursRaw = JSON.parse(String(req.body.hours || '[]'));
+  } catch {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'Opening hours are not valid.');
+  }
+  const hoursParsed = z
+    .array(
+      z.object({
+        dayOfWeek: z.number().int().min(0).max(6),
+        openTime: z.string().nullable(),
+        closeTime: z.string().nullable(),
+        closed: z.boolean(),
+      }),
+    )
+    .safeParse(hoursRaw);
+  if (!hoursParsed.success || hoursParsed.data.length !== 7 || new Set(hoursParsed.data.map((h) => h.dayOfWeek)).size !== 7) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'Opening hours must include all seven days.');
+  }
+  const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+  for (const h of hoursParsed.data) {
+    if (!h.closed && (!h.openTime || !h.closeTime || !timeRe.test(h.openTime) || !timeRe.test(h.closeTime))) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'Enter valid opening and closing times for each open day.');
+    }
+    if (!h.closed && h.openTime === h.closeTime) throw new HttpError(400, 'VALIDATION_ERROR', 'Opening and closing times cannot be the same.');
+  }
+
+  let servicesRaw: unknown;
+  let productsRaw: unknown;
+  try {
+    servicesRaw = JSON.parse(String(req.body.services || '[]'));
+    productsRaw = JSON.parse(String(req.body.products || '[]'));
+  } catch {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'Services or products are not valid.');
+  }
+  const servicesParsed = z.array(z.string().trim().min(1).max(100)).min(1, 'Add at least one service.').max(20).safeParse(servicesRaw);
+  if (!servicesParsed.success) throw new HttpError(400, 'VALIDATION_ERROR', servicesParsed.error.issues[0]?.message || 'Add at least one service.');
+  const productsParsed = z
+    .array(
+      z.object({
+        name: z.string().trim().min(1).max(100),
+        description: z.string().trim().max(300).optional().default(''),
+        priceCents: z.number().int().min(0).max(100_000_000).nullable().optional(),
+        discountPriceCents: z.number().int().min(0).max(100_000_000).nullable().optional(),
+        imageUrl: z.string().trim().max(500).optional().default(''),
+        sourceUrl: z.string().trim().max(500).optional().default(''),
+      }),
+    )
+    .max(20)
+    .safeParse(productsRaw);
+  if (!productsParsed.success) throw new HttpError(400, 'VALIDATION_ERROR', 'Check the product list.');
+
+  const urlField = (raw: string, label: string, allowLocal: boolean): string | null => {
+    if (!raw) return null;
+    if (allowLocal && raw.startsWith('/') && !raw.startsWith('//')) return raw;
+    try {
+      const url = new URL(raw);
+      if (['http:', 'https:'].includes(url.protocol)) return url.toString();
+    } catch {
+      /* handled below */
+    }
+    throw new HttpError(400, 'VALIDATION_ERROR', `Enter a valid ${label}.`);
+  };
+
+  const products = productsParsed.data.map((product) => {
+    const price = product.priceCents ?? null;
+    const discount = product.discountPriceCents ?? null;
+    if (discount !== null && price === null) throw new HttpError(400, 'VALIDATION_ERROR', `Add a normal price before a discount price for “${product.name}”.`);
+    if (discount !== null && price !== null && discount >= price) throw new HttpError(400, 'VALIDATION_ERROR', `The discount price for “${product.name}” must be lower than the normal price.`);
+    return {
+      name: product.name,
+      description: product.description,
+      priceCents: price,
+      discountPriceCents: discount,
+      imageUrl: urlField(product.imageUrl, 'product image address', true),
+      sourceUrl: urlField(product.sourceUrl, 'product source link', false),
+    };
+  });
+
+  return {
+    ...base,
+    hours: hoursParsed.data.map((h) => ({ ...h, openTime: h.closed ? null : h.openTime, closeTime: h.closed ? null : h.closeTime })).sort((a, b) => a.dayOfWeek - b.dayOfWeek),
+    services: servicesParsed.data,
+    products,
+  };
+}
+
+function getUploadedFiles(req: Request): { logo: Express.Multer.File[]; images: Express.Multer.File[] } {
+  const files = (req.files || {}) as Record<string, Express.Multer.File[]>;
+  return { logo: files.logo || [], images: files.images || [] };
+}
+
+function saveUploaded(file: Express.Multer.File): string {
+  const ext = file.mimetype === 'image/png' ? 'png' : file.mimetype === 'image/webp' ? 'webp' : file.mimetype === 'image/gif' ? 'gif' : 'jpg';
+  const filename = `${randomUUID()}.${ext}`;
+  fs.writeFileSync(path.join(uploadDir, filename), file.buffer);
+  return `/uploads/${filename}`;
+}
+
+function uniqueSlug(baseName: string, excludeId?: string): string {
+  const base = slugify(baseName) || 'listing';
+  let candidate = base;
+  let counter = 2;
+  while (true) {
+    const row = db.prepare('SELECT id FROM businesses WHERE slug = ?').get(candidate) as { id: string } | undefined;
+    if (!row || row.id === excludeId) return candidate;
+    candidate = `${base}-${counter}`;
+    counter += 1;
+  }
+}
+
+function approximateCoords(cityName: string, suburb: string, seed: string): { lat: number | null; lng: number | null } {
+  const city = findCity(cityName);
+  const sub = suburb ? findSuburb(suburb) : undefined;
+  if (!city && !sub) return { lat: null, lng: null };
+  const base = sub?.suburb ?? city!;
+  let hash = 0;
+  for (const char of seed) hash = (hash * 31 + char.charCodeAt(0)) % 997;
+  const latOffset = ((hash % 9) - 4) * 0.0007;
+  const lngOffset = (((hash * 7) % 9) - 4) * 0.0007;
+  return { lat: Number((base.lat + latOffset).toFixed(5)), lng: Number((base.lng + lngOffset).toFixed(5)) };
+}
+
+function writeHoursAndServices(businessId: string, data: ParsedBusinessForm) {
+  db.prepare('DELETE FROM business_hours WHERE business_id = ?').run(businessId);
+  const insertHour = db.prepare('INSERT INTO business_hours (id, business_id, day_of_week, open_time, close_time, closed) VALUES (?, ?, ?, ?, ?, ?)');
+  for (const h of data.hours) insertHour.run(randomUUID(), businessId, h.dayOfWeek, h.openTime, h.closeTime, h.closed ? 1 : 0);
+
+  db.prepare('DELETE FROM business_services WHERE business_id = ?').run(businessId);
+  const insertService = db.prepare('INSERT INTO business_services (id, business_id, name, description, sort_order) VALUES (?, ?, ?, NULL, ?)');
+  data.services.forEach((service, index) => insertService.run(randomUUID(), businessId, service, index));
+
+  db.prepare('DELETE FROM business_products WHERE business_id = ?').run(businessId);
+  const insertProduct = db.prepare(
+    `INSERT INTO business_products (id, business_id, name, description, price_cents, discount_price_cents, image_url, source_url, image_illustrative, sort_order)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+  );
+  data.products.forEach((product, index) =>
+    insertProduct.run(
+      randomUUID(),
+      businessId,
+      product.name,
+      product.description || null,
+      product.priceCents,
+      product.discountPriceCents,
+      product.imageUrl,
+      product.sourceUrl,
+      index,
+    ),
+  );
+}
+
+function ownerBusinesses(userId: string) {
+  const rows = db
+    .prepare(
+      `SELECT b.id, b.name, b.slug, b.description, b.city, b.suburb, b.address, b.cover_image_url, b.logo_url, b.price_range,
+              b.verified, b.is_demo, b.featured, b.status, b.rejection_reason, b.view_count, b.created_at, b.updated_at,
+              c.slug AS category_slug, c.name AS category_name, c.icon AS category_icon, c.color AS category_color,
+              (SELECT AVG(r.rating) FROM reviews r WHERE r.business_id = b.id AND r.status = 'published') AS rating_avg,
+              (SELECT COUNT(*) FROM reviews r WHERE r.business_id = b.id AND r.status = 'published') AS rating_count,
+              (SELECT COUNT(*) FROM favourites f WHERE f.business_id = b.id) AS favourite_count,
+              (SELECT COUNT(*) FROM business_events e WHERE e.business_id = b.id AND e.event_type = 'contact') AS contact_clicks,
+              (SELECT COUNT(*) FROM business_events e WHERE e.business_id = b.id AND e.event_type = 'website') AS website_clicks,
+              (SELECT COUNT(*) FROM business_events e WHERE e.business_id = b.id AND e.event_type = 'directions') AS direction_clicks
+       FROM businesses b JOIN categories c ON c.id = b.category_id WHERE b.owner_id = ? ORDER BY b.created_at DESC`,
+    )
+    .all(userId) as {
+    id: string;
+    name: string;
+    slug: string;
+    description: string;
+    city: string;
+    suburb: string | null;
+    address: string | null;
+    cover_image_url: string | null;
+    logo_url: string | null;
+    price_range: number;
+    verified: number;
+    is_demo: number;
+    featured: number;
+    status: string;
+    rejection_reason: string | null;
+    view_count: number;
+    created_at: string;
+    updated_at: string;
+    category_slug: string;
+    category_name: string;
+    category_icon: string;
+    category_color: string;
+    rating_avg: number | null;
+    rating_count: number;
+    favourite_count: number;
+    contact_clicks: number;
+    website_clicks: number;
+    direction_clicks: number;
+  }[];
+  return rows.map((b) => ({
+    id: b.id,
+    name: b.name,
+    slug: b.slug,
+    description: b.description,
+    category: { slug: b.category_slug, name: b.category_name, icon: b.category_icon, color: b.category_color },
+    city: b.city,
+    suburb: b.suburb,
+    address: b.address,
+    coverImage: b.cover_image_url,
+    logoUrl: b.logo_url,
+    priceRange: b.price_range,
+    verified: Boolean(b.verified),
+    isDemo: Boolean(b.is_demo),
+    featured: Boolean(b.featured),
+    status: b.status,
+    rejectionReason: b.rejection_reason,
+    viewCount: Math.max(b.view_count, 0),
+    createdAt: b.created_at,
+    updatedAt: b.updated_at,
+    rating: { average: b.rating_avg, count: b.rating_count },
+    stats: { favourites: b.favourite_count, contactClicks: b.contact_clicks, websiteClicks: b.website_clicks, directionClicks: b.direction_clicks },
+  }));
+}
+
+app.get('/api/owner/dashboard', requireAuth, (req, res) => {
+  const user = authedUser(req);
+  const businesses = ownerBusinesses(user.id);
+  const reviews = db
+    .prepare(
+      `SELECT r.id, r.rating, r.body, r.owner_response, r.owner_response_at, r.created_at, r.is_demo,
+              u.name AS author_name, u.avatar_color AS author_color, b.name AS business_name, b.slug AS business_slug
+       FROM reviews r JOIN businesses b ON b.id = r.business_id JOIN users u ON u.id = r.user_id
+       WHERE b.owner_id = ? AND r.status = 'published' ORDER BY r.created_at DESC LIMIT 6`,
+    )
+    .all(user.id) as {
+    id: string;
+    rating: number;
+    body: string;
+    owner_response: string | null;
+    owner_response_at: string | null;
+    created_at: string;
+    is_demo: number;
+    author_name: string;
+    author_color: string;
+    business_name: string;
+    business_slug: string;
+  }[];
+  const claims = db
+    .prepare(
+      `SELECT cl.id, cl.status, cl.evidence, cl.created_at, cl.admin_notes, b.name AS business_name, b.slug AS business_slug
+       FROM business_claims cl JOIN businesses b ON b.id = cl.business_id WHERE cl.user_id = ? ORDER BY cl.created_at DESC`,
+    )
+    .all(user.id) as { id: string; status: string; evidence: string; created_at: string; admin_notes: string | null; business_name: string; business_slug: string }[];
+  res.json({
+    businesses,
+    recentReviews: reviews.map((r) => ({
+      id: r.id,
+      rating: r.rating,
+      body: r.body,
+      ownerResponse: r.owner_response,
+      ownerResponseAt: r.owner_response_at,
+      createdAt: r.created_at,
+      isExample: Boolean(r.is_demo),
+      author: { name: r.author_name, color: r.author_color },
+      business: { name: r.business_name, slug: r.business_slug },
+    })),
+    claims: claims.map((c) => ({
+      id: c.id,
+      status: c.status,
+      evidence: c.evidence,
+      createdAt: c.created_at,
+      adminNotes: c.admin_notes,
+      business: { name: c.business_name, slug: c.business_slug },
+    })),
+  });
+});
+
+app.get('/api/owner/businesses/:id', requireAuth, (req, res) => {
+  const user = authedUser(req);
+  const business = ownerBusinesses(user.id).find((b) => b.id === req.params.id);
+  if (!business) throw new HttpError(404, 'NOT_FOUND', 'Listing not found.');
+  const row = db.prepare('SELECT * FROM businesses WHERE id = ?').get(business.id) as Record<string, unknown>;
+  res.json({
+    business: {
+      id: row.id,
+      name: row.name,
+      category: business.category.slug,
+      description: row.description,
+      address: row.address,
+      province: row.province,
+      city: row.city,
+      suburb: row.suburb,
+      postalCode: row.postal_code,
+      phone: row.phone,
+      email: row.email,
+      website: row.website,
+      instagram: row.instagram,
+      facebook: row.facebook,
+      whatsapp: row.whatsapp,
+      logoUrl: row.logo_url,
+      coverImage: row.cover_image_url,
+      priceRange: row.price_range,
+      status: row.status,
+      rejectionReason: row.rejection_reason,
+      hours: db.prepare('SELECT day_of_week, open_time, close_time, closed FROM business_hours WHERE business_id = ? ORDER BY day_of_week').all(business.id).map((h) => {
+        const hour = h as { day_of_week: number; open_time: string | null; close_time: string | null; closed: number };
+        return { dayOfWeek: hour.day_of_week, openTime: hour.open_time, closeTime: hour.close_time, closed: Boolean(hour.closed) };
+      }),
+      services: listServices(business.id).map((s) => s.name),
+      products: listProducts(business.id),
+      images: db.prepare('SELECT id, url, alt FROM business_images WHERE business_id = ? ORDER BY sort_order').all(business.id),
+    },
+  });
+});
+
+app.post(
+  '/api/owner/businesses',
+  requireAuth,
+  contentLimiter,
+  upload.fields([{ name: 'logo', maxCount: 1 }, { name: 'images', maxCount: 6 }]),
+  asyncHandler(async (req, res) => {
+    const user = authedUser(req);
+    const data = parseBusinessForm(req);
+    const category = db.prepare('SELECT id FROM categories WHERE slug = ? AND is_active = 1').get(data.category) as { id: string } | undefined;
+    if (!category) throw new HttpError(400, 'VALIDATION_ERROR', 'Choose a valid category.');
+    const files = getUploadedFiles(req);
+    const id = randomUUID();
+    const slug = uniqueSlug(data.name);
+    const coords = approximateCoords(data.city, data.suburb, slug);
+    const now = nowIso();
+    const logoUrl = files.logo[0] ? saveUploaded(files.logo[0]) : null;
+    const imageUrls = files.images.map(saveUploaded);
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO businesses (id, owner_id, name, slug, category_id, description, address, province, city, suburb, postal_code, lat, lng,
+          phone, email, website, instagram, facebook, whatsapp, logo_url, cover_image_url, price_range, verified, is_demo, featured, status, view_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'pending', 0, ?, ?)`,
+      ).run(
+        id, user.id, data.name, slug, category.id, data.description, data.address, data.province, data.city, data.suburb || null,
+        data.postal_code || null, coords.lat, coords.lng, data.phone, data.email, data.website || null, data.instagram || null,
+        data.facebook || null, data.whatsapp || null, logoUrl, imageUrls[0] ?? null, data.price_range, now, now,
+      );
+      writeHoursAndServices(id, data);
+      imageUrls.forEach((url, index) => {
+        db.prepare('INSERT INTO business_images (id, business_id, url, alt, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+          randomUUID(), id, url, `${data.name} photo ${index + 1}`, index, now,
+        );
+      });
+    })();
+    res.status(201).json({ id, slug, status: 'pending' });
+  }),
+);
+
+app.patch(
+  '/api/owner/businesses/:id',
+  requireAuth,
+  contentLimiter,
+  upload.fields([{ name: 'logo', maxCount: 1 }, { name: 'images', maxCount: 6 }]),
+  asyncHandler(async (req, res) => {
+    const user = authedUser(req);
+    const existing = db.prepare('SELECT id, slug, name, logo_url, cover_image_url, owner_id FROM businesses WHERE id = ?').get(req.params.id) as
+      | { id: string; slug: string; name: string; logo_url: string | null; cover_image_url: string | null; owner_id: string | null }
+      | undefined;
+    if (!existing) throw new HttpError(404, 'NOT_FOUND', 'Listing not found.');
+    if (existing.owner_id !== user.id) throw new HttpError(403, 'NOT_OWNER', 'You can only edit your own listings.');
+    const data = parseBusinessForm(req);
+    const category = db.prepare('SELECT id FROM categories WHERE slug = ? AND is_active = 1').get(data.category) as { id: string } | undefined;
+    if (!category) throw new HttpError(400, 'VALIDATION_ERROR', 'Choose a valid category.');
+    const files = getUploadedFiles(req);
+    const coords = approximateCoords(data.city, data.suburb, existing.slug);
+    const now = nowIso();
+    const logoUrl = files.logo[0] ? saveUploaded(files.logo[0]) : existing.logo_url;
+    const imageUrls = files.images.map(saveUploaded);
+    const maxOrder = (db.prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM business_images WHERE business_id = ?').get(existing.id) as { m: number }).m;
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE businesses SET name = ?, category_id = ?, description = ?, address = ?, province = ?, city = ?, suburb = ?, postal_code = ?,
+          lat = ?, lng = ?, phone = ?, email = ?, website = ?, instagram = ?, facebook = ?, whatsapp = ?, logo_url = ?,
+          cover_image_url = ?, price_range = ?, status = 'pending', rejection_reason = NULL, updated_at = ? WHERE id = ?`,
+      ).run(
+        data.name, category.id, data.description, data.address, data.province, data.city, data.suburb || null, data.postal_code || null,
+        coords.lat, coords.lng, data.phone, data.email, data.website || null, data.instagram || null, data.facebook || null,
+        data.whatsapp || null, logoUrl, existing.cover_image_url ?? imageUrls[0] ?? null, data.price_range, now, existing.id,
+      );
+      writeHoursAndServices(existing.id, data);
+      imageUrls.forEach((url, index) => {
+        db.prepare('INSERT INTO business_images (id, business_id, url, alt, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+          randomUUID(), existing.id, url, `${data.name} photo ${maxOrder + index + 1}`, maxOrder + index + 1, now,
+        );
+      });
+    })();
+    res.json({ id: existing.id, slug: existing.slug, status: 'pending' });
+  }),
+);
+
+app.delete(
+  '/api/owner/businesses/:businessId/images/:imageId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const user = authedUser(req);
+    const business = db.prepare('SELECT id, owner_id, cover_image_url FROM businesses WHERE id = ?').get(req.params.businessId) as
+      | { id: string; owner_id: string | null; cover_image_url: string | null }
+      | undefined;
+    if (!business) throw new HttpError(404, 'NOT_FOUND', 'Listing not found.');
+    if (business.owner_id !== user.id) throw new HttpError(403, 'NOT_OWNER', 'You can only edit your own listings.');
+    const image = db.prepare('SELECT id, url FROM business_images WHERE id = ? AND business_id = ?').get(req.params.imageId, business.id) as
+      | { id: string; url: string }
+      | undefined;
+    if (!image) throw new HttpError(404, 'NOT_FOUND', 'Photo not found.');
+    db.transaction(() => {
+      db.prepare('DELETE FROM business_images WHERE id = ?').run(image.id);
+      if (business.cover_image_url === image.url) {
+        const next = db.prepare('SELECT url FROM business_images WHERE business_id = ? ORDER BY sort_order LIMIT 1').get(business.id) as { url: string } | undefined;
+        db.prepare("UPDATE businesses SET cover_image_url = ?, status = 'pending', updated_at = ? WHERE id = ?").run(next?.url ?? null, nowIso(), business.id);
+      } else {
+        db.prepare("UPDATE businesses SET status = 'pending', updated_at = ? WHERE id = ?").run(nowIso(), business.id);
+      }
+    })();
+    res.json({ ok: true });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Billing
 // ---------------------------------------------------------------------------
 
 app.get('/api/billing/config', (_req, res) => {
-  res.json({ provider: 'whop', configured: isWhopConfigured() });
+  res.json({
+    provider: 'whop',
+    configured: isWhopConfigured(),
+    sandbox: false,
+    plans: {
+      free: { monthly: PLAN_PRICING.free.monthly, dailySearches: PLAN_PRICING.free.dailySearches, favouriteLimit: PLAN_PRICING.free.favouriteLimit },
+      premium: { monthly: PLAN_PRICING.premium.monthly },
+    },
+    currency: 'ZAR',
+    prices: PRICE_RANGES,
+  });
 });
 
 app.post(
   '/api/billing/checkout',
   requireAuth,
+  authLimiter,
   asyncHandler(async (req, res) => {
     const user = authedUser(req);
-    const body = parseBody(z.object({ plan: z.enum(['premium']), billingCycle: z.enum(['monthly']) }), req.body);
-    const result = await createWhopCheckout(user.id, body.plan, body.billingCycle);
-    res.json(result);
+    const body = parseBody(z.object({ billingCycle: z.enum(['monthly']) }), req.body);
+    const sub = syncSubscription(user.id);
+    if (sub.plan === 'premium' && sub.status === 'active') {
+      throw new HttpError(409, 'ALREADY_PREMIUM', sub.cancelAtPeriodEnd ? 'Your Premium plan is active until the end of the current period. Use Resume plan to keep it.' : 'Your FindIt Premium plan is already active.');
+    }
+    const { checkoutUrl, checkoutId } = await createWhopCheckout(user);
+    res.json({ checkoutUrl, paymentId: checkoutId, amountCents: PLAN_PRICING.premium[body.billingCycle] });
   }),
 );
 
-app.post('/api/billing/cancel', requireAuth, asyncHandler(async (req, res) => {
+app.get('/api/billing/payments/:ref', requireAuth, (req, res) => {
   const user = authedUser(req);
-  const result = cancelSubscription(user.id);
-  res.json(result);
-}));
+  const payment = db
+    .prepare('SELECT provider_ref, billing_cycle, amount_cents, status, created_at, completed_at FROM subscription_payments WHERE provider_ref = ? AND user_id = ?')
+    .get(req.params.ref, user.id) as
+    | { provider_ref: string; billing_cycle: 'monthly' | 'yearly'; amount_cents: number; status: string; created_at: string; completed_at: string | null }
+    | undefined;
+  if (!payment) throw new HttpError(404, 'NOT_FOUND', 'Payment not found.');
+  const sub = syncSubscription(user.id);
+  res.json({
+    payment: {
+      ref: payment.provider_ref,
+      billingCycle: payment.billing_cycle,
+      amountCents: payment.amount_cents,
+      status: payment.status,
+      createdAt: payment.created_at,
+      completedAt: payment.completed_at,
+    },
+    subscription: sub,
+  });
+});
 
-app.post('/api/billing/resume', requireAuth, asyncHandler(async (req, res) => {
+app.post('/api/billing/cancel', requireAuth, (req, res) => {
   const user = authedUser(req);
-  const result = resumeSubscription(user.id);
-  res.json(result);
-}));
+  cancelSubscription(user.id);
+  res.json({ user: getAuthUser(req) });
+});
 
-// ---------------------------------------------------------------------------
-// Admin routes
-// ---------------------------------------------------------------------------
+app.post('/api/billing/resume', requireAuth, (req, res) => {
+  const user = authedUser(req);
+  resumeSubscription(user.id);
+  res.json({ user: getAuthUser(req) });
+});
 
+
+
+// Google Maps place photos are served through the server so the API key never reaches the browser.
+const photoCache = new Map<string, { buffer: Buffer; contentType: string; at: number }>();
+app.get(
+  '/api/auto-photo/:id',
+  asyncHandler(async (req, res) => {
+    const row = db.prepare('SELECT id, url, source_ref FROM business_images WHERE id = ?').get(req.params.id) as
+      | { id: string; url: string; source_ref: string | null }
+      | undefined;
+    if (!row) throw new HttpError(404, 'NOT_FOUND', 'Image not found.');
+    if (!row.source_ref) {
+      res.redirect(302, row.url);
+      return;
+    }
+    const cached = photoCache.get(row.id);
+    if (cached && Date.now() - cached.at < 12 * 3_600_000) {
+      res.setHeader('Content-Type', cached.contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(cached.buffer);
+      return;
+    }
+    const photo = await fetchGooglePhoto(row.source_ref);
+    if (!photo) throw new HttpError(404, 'NOT_FOUND', 'Image not available.');
+    if (photoCache.size > 200) photoCache.clear();
+    photoCache.set(row.id, { ...photo, at: Date.now() });
+    res.setHeader('Content-Type', photo.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(photo.buffer);
+  }),
+);
+
+// Admin API
 app.use('/api/admin', adminRouter);
 
-// ---------------------------------------------------------------------------
-// SPA fallback
-// ---------------------------------------------------------------------------
+// API errors
+app.use('/api', (_req, _res, next) => next(new HttpError(404, 'NOT_FOUND', 'API route not found.')));
 
-const distDir = path.join(process.cwd(), 'dist');
-if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir, { maxAge: '1h', index: false }));
-  app.get('*', (_req, res) => {
-    res.sendFile(path.join(distDir, 'index.html'));
-  });
+// Production frontend
+if (isProd) {
+  const distDir = path.join(process.cwd(), 'dist');
+  if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir, { maxAge: '1h', index: false }));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
 }
 
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (res.headersSent) return;
+  if (err instanceof ZodError) {
+    const fields: Record<string, string> = {};
+    for (const issue of err.issues) fields[issue.path.join('.') || '_'] = issue.message;
+    res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: err.issues[0]?.message || 'Check the form and try again.', fields } });
+    return;
+  }
   if (err instanceof HttpError) {
     res.status(err.status).json({ error: { code: err.code, message: err.message, ...(err.extra || {}) } });
     return;
   }
-  if (err instanceof ZodError) {
-    res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: err.issues[0]?.message || 'Please check your input.' } });
+  if (err instanceof multer.MulterError) {
+    const message = err.code === 'LIMIT_FILE_SIZE' ? 'Each image must be 3 MB or smaller.' : 'Too many files were uploaded. Use up to 6 photos and 1 logo.';
+    res.status(400).json({ error: { code: 'UPLOAD_ERROR', message } });
     return;
   }
-  console.error('[unhandled]', err);
-  res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Something went wrong. Please try again.' } });
+  console.error('[findit] Unhandled error:', err);
+  res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Something went wrong on our side. Please try again.' } });
 });
