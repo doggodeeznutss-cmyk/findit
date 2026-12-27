@@ -102,7 +102,7 @@ export default function BillingReturnPage() {
         <p className="eyebrow mb-2 justify-center">Payment processing</p>
         <h1 className="text-2xl font-bold text-white sm:text-3xl">We are still confirming your payment.</h1>
         <p className="mt-3 text-sm leading-relaxed text-text-muted">Whop confirms payments by secure server callback. If you were charged, Premium will activate shortly. Check your dashboard in a moment.</p>
-        <div className="mt-6 flex justify-center gap-2"><Link to="/dashboard#billing" className="btn-primary">Go to dashboard</Link><Link to="/dashboard#billing" className="btn-secondary">Pricing</Link></div>
+        <div className="mt-6 flex justify-center gap-2"><Link to="/dashboard#billing" className="btn-primary">Go to dashboard</Link><Link to="/pricing" className="btn-secondary">Pricing</Link></div>
       </div>
     </div>
   );
