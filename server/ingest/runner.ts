@@ -11,9 +11,12 @@ import { scanWebsite } from './websites';
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
+/** Maximum new OpenStreetMap listings added for one town in a single search. */
 const MAX_NEW_OSM_PER_TOWN = 30;
+/** Best listings kept for each category in the first pick, so one crowded category cannot hide the rest. */
 const OSM_PER_CATEGORY = 6;
 
+/** Higher score = more complete public details, so the best listings are added first. */
 function osmRichness(record: DiscoveredBusiness): number {
   return (record.website ? 4 : 0) + (record.phone ? 3 : 0) + (record.hours ? 2 : 0) + (record.address ? 1 : 0)
     + Math.min(1, record.imageUrls.length + record.photoRefs.length) + Math.min(1, record.services.length * 0.5) + (record.email ? 0.5 : 0);
@@ -55,6 +58,11 @@ type BusinessIndex = ReturnType<typeof buildBusinessIndex>;
 let cycleRunning = false;
 let timer: NodeJS.Timeout | null = null;
 
+// ---------------------------------------------------------------------------
+// Queue setup
+// ---------------------------------------------------------------------------
+
+/** Fill the task queue with every South African town, then every town × category for Google Maps. */
 export function seedTownTasks(): number {
   const insert = db.prepare(
     `INSERT OR IGNORE INTO ingestion_tasks (id, provider, city, province, category_slug, lat, lng, priority, next_run_at)
@@ -83,6 +91,7 @@ export function ensureWebsiteScans(): void {
 
 export function ensureIngestionSetup(): void {
   db.prepare("UPDATE ingestion_tasks SET status = 'pending' WHERE status = 'running'").run();
+  // Old town names (renamed or merged into another town) are no longer in the list. Drop their tasks so they stop using update requests.
   const townNames = new Set(ALL_CITIES.map((town) => town.name));
   const taskRows = db.prepare('SELECT id, city FROM ingestion_tasks').all() as { id: string; city: string }[];
   const removeTask = db.prepare('DELETE FROM ingestion_tasks WHERE id = ?');
@@ -92,6 +101,10 @@ export function ensureIngestionSetup(): void {
   seedTownTasks();
   ensureWebsiteScans();
 }
+
+// ---------------------------------------------------------------------------
+// Matching and saving discovered businesses
+// ---------------------------------------------------------------------------
 
 const GENERIC_NAME_WORDS = new Set(['the', 'and', 'shop', 'store', 'restaurant', 'cafe', 'café', 'services', 'service', 'group', 'pty', 'ltd', 'inc', 'co', 'sa', 'south', 'africa', 'benoni']);
 
@@ -150,6 +163,7 @@ function writeHoursIfNone(businessId: string, hours: (string | null)[] | null): 
   if (hours.filter(Boolean).length < 3) return false;
   const insert = db.prepare('INSERT OR IGNORE INTO business_hours (id, business_id, day_of_week, open_time, close_time, closed) VALUES (?, ?, ?, ?, ?, ?)');
   hours.forEach((range, indexInWeek) => {
+    // Input runs Monday (index 0) to Sunday (index 6). day_of_week: 0 = Sunday, 1 = Monday ...
     const dayOfWeek = (indexInWeek + 1) % 7;
     if (!range) {
       insert.run(randomUUID(), businessId, dayOfWeek, null, null, 1);
@@ -161,8 +175,10 @@ function writeHoursIfNone(businessId: string, hours: (string | null)[] | null): 
   return true;
 }
 
+/** Cache of image links that were already checked, so a link is tested once. */
 const imageCheckCache = new Map<string, boolean>();
 
+/** True when a link really returns a picture (not a 404 page, a login wall or a placeholder). */
 async function isServableImage(rawUrl: string): Promise<boolean> {
   const cached = imageCheckCache.get(rawUrl);
   if (cached !== undefined) return cached;
@@ -185,8 +201,10 @@ async function isServableImage(rawUrl: string): Promise<boolean> {
           ok = true;
           break;
         }
+        // Only retry with GET when the server refuses the HEAD request.
         if (method === 'GET' || ![403, 405, 501].includes(res.status)) break;
       } catch {
+        // network hiccup: try the next method, then give up
       }
     }
   }
@@ -305,6 +323,7 @@ async function mergeDiscovered(rec: DiscoveredBusiness, index: BusinessIndex, ca
 
   const row = index.rows.find((item) => item.id === existingId);
   if (!row) {
+    // The linked business was deleted. Register against the current record's own row if possible, otherwise add fresh.
     return 'unchanged';
   }
   const now = nowIso();
@@ -313,6 +332,7 @@ async function mergeDiscovered(rec: DiscoveredBusiness, index: BusinessIndex, ca
   if (rec.website) {
     db.prepare('INSERT OR IGNORE INTO website_scans (business_id, next_scan_at) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM businesses WHERE id = ?)').run(row.id, now, row.id);
   }
+  // Listings with an owner are controlled by that owner. Only the public source record is refreshed.
   if (row.owner_id) return 'unchanged';
 
   const sets: string[] = [];
@@ -343,12 +363,30 @@ async function mergeDiscovered(rec: DiscoveredBusiness, index: BusinessIndex, ca
   return changed ? 'updated' : 'unchanged';
 }
 
+// ---------------------------------------------------------------------------
+// Website product and discount updates
+// ---------------------------------------------------------------------------
+
+type ExistingProduct = {
+  id: string;
+  name: string;
+  description: string | null;
+  price_cents: number | null;
+  discount_price_cents: number | null;
+  image_url: string | null;
+  source_url: string | null;
+  external_key: string | null;
+  auto_ingested: number;
+  sort_order: number;
+};
+
 const NAME_NOISE = new Set(['the', 'and', 'with', 'for', 'only', 'special', 'large', 'small', 'regular', 'single', 'each', 'from', 'per', 'our', 'new']);
 
 function comparableTokens(name: string): Set<string> {
   return new Set(normalizeName(name).split(' ').filter((token) => token.length > 1 && !NAME_NOISE.has(token)));
 }
 
+/** True when two product names describe the same item, for example "King Prawns" and "King Prawns (6)". */
 function similarProductName(a: string, b: string): boolean {
   const left = comparableTokens(a);
   const right = comparableTokens(b);
@@ -363,7 +401,7 @@ function mergeSiteProducts(businessId: string, products: Awaited<ReturnType<type
   const now = nowIso();
   const existing = db
     .prepare('SELECT id, name, description, price_cents, discount_price_cents, image_url, source_url, external_key, auto_ingested, sort_order FROM business_products WHERE business_id = ?')
-    .all(businessId) as { id: string; name: string; description: string | null; price_cents: number | null; discount_price_cents: number | null; image_url: string | null; source_url: string | null; external_key: string | null; auto_ingested: number; sort_order: number }[];
+    .all(businessId) as ExistingProduct[];
   const manualNames = existing.filter((row) => !row.auto_ingested).map((row) => row.name);
   const autoNames = existing.filter((row) => row.auto_ingested).map((row) => ({ key: row.external_key, name: row.name }));
   const byKey = new Map(existing.filter((row) => row.auto_ingested && row.external_key).map((row) => [row.external_key as string, row]));
@@ -375,6 +413,7 @@ function mergeSiteProducts(businessId: string, products: Awaited<ReturnType<type
 
   for (const product of products) {
     seen.add(product.key);
+    // Hand-written or owner products win. Skip site items that clearly describe the same thing.
     if (manualNames.some((name) => similarProductName(product.name, name))) continue;
     const cur = byKey.get(product.key);
     if (cur) {
@@ -385,8 +424,10 @@ function mergeSiteProducts(businessId: string, products: Awaited<ReturnType<type
         discount = product.discountPriceCents;
       } else if (product.priceCents !== null) {
         if (regular !== null && product.priceCents < regular) {
+          // The page shows a lower price than the old normal price: treat it as a discount.
           discount = product.priceCents;
         } else if (regular !== null && discount !== null && product.priceCents >= regular) {
+          // Back to the old normal price: the discount ended.
           regular = product.priceCents;
           discount = null;
         } else if (regular === null) {
@@ -408,6 +449,7 @@ function mergeSiteProducts(businessId: string, products: Awaited<ReturnType<type
       if (changed) updated += 1;
       if (discount !== null && regular !== null && discount < regular) deals += 1;
     } else {
+      // Do not add a second copy of an item that is already listed automatically under a slightly different name.
       if (autoNames.some((row) => row.key !== product.key && similarProductName(product.name, row.name))) continue;
       const regular = product.priceCents ?? product.discountPriceCents;
       const discount = product.explicitDiscount && product.priceCents !== null && product.discountPriceCents !== null && product.discountPriceCents < product.priceCents ? product.discountPriceCents : null;
@@ -423,6 +465,7 @@ function mergeSiteProducts(businessId: string, products: Awaited<ReturnType<type
     }
   }
 
+  // Remove auto-collected products that are no longer on pages we could read this time.
   if (scannedUrls.length) {
     const pages = new Set(scannedUrls);
     for (const row of existing) {
@@ -433,9 +476,17 @@ function mergeSiteProducts(businessId: string, products: Awaited<ReturnType<type
   return { added, updated, deals };
 }
 
+// ---------------------------------------------------------------------------
+// Cycles
+// ---------------------------------------------------------------------------
+
+/** OpenStreetMap's free servers are shared. Wait at least this long between requests. */
 const OSM_GAP_MS = 7_000;
+/** Small towns searched together in one request. One request covers up to this many towns. */
 const OSM_BATCH_SIZE = 4;
+/** Smaller search circle for small towns, so a grouped request costs the free server less. */
 const OSM_SMALL_RADIUS_M = 7_000;
+/** Only towns this close to each other share a request. */
 const OSM_NEAR_KM = 60;
 let lastOsmRequestAt = 0;
 
@@ -443,6 +494,7 @@ function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Names already seen automatically in other towns are usually chains. Give local businesses priority. */
 function chainNameCounts(): Map<string, number> {
   const rows = db
     .prepare('SELECT name AS key, COUNT(DISTINCT city) AS towns FROM businesses WHERE auto_ingested = 1 GROUP BY LOWER(TRIM(name))')
@@ -455,6 +507,10 @@ function osmSortScore(record: DiscoveredBusiness, chains: Map<string, number>): 
   return osmRichness(record) - (chain ? 6 : 0);
 }
 
+/**
+ * Pick the listings to add for one town: a few best places from every category first (round by round, food first),
+ * then the rest by score. Without this, shops with many map tags filled all 30 slots and towns lost their restaurants.
+ */
 function selectOsmRecords(records: DiscoveredBusiness[], chains: Map<string, number>): DiscoveredBusiness[] {
   const scored = records.map((record) => ({ record, score: osmSortScore(record, chains) }));
   const groups = new Map<string, typeof scored>();
@@ -513,6 +569,7 @@ async function runWebsiteScans(summary: RunSummary, opts: { trigger: 'schedule' 
       if (result.imageUrls.length) {
         const hasImages = (db.prepare('SELECT COUNT(*) AS count FROM business_images WHERE business_id = ?').get(row.business_id) as { count: number }).count > 0;
         if (!hasImages) {
+          // Only keep links that really return a picture, so no broken images end up on the site.
           const usableImages: string[] = [];
           for (const imageUrl of result.imageUrls) {
             if (await isServableImage(imageUrl)) usableImages.push(imageUrl);
@@ -537,6 +594,10 @@ async function runWebsiteScans(summary: RunSummary, opts: { trigger: 'schedule' 
   }
 }
 
+/**
+ * OpenStreetMap towns, grouped into a few polite requests. Nearby small towns share one request,
+ * so more towns get covered while the free server gets fewer, lighter requests.
+ */
 async function runOsmTasks(
   summary: RunSummary,
   maxRequests: number,
@@ -564,6 +625,7 @@ async function runOsmTasks(
     if (!seed) break;
     used.add(seed.id);
     const batch: TaskRow[] = [seed];
+    // Big cities get their own full-size request. Small towns are grouped with close neighbours.
     if (!opts.city && seed.priority > 1) {
       const neighbours = pool
         .filter((task) => !used.has(task.id) && task.priority > 1 && task.province === seed.province)
@@ -597,6 +659,8 @@ async function runOsmTasks(
       const freshCategories = categoryIds();
       for (const task of batch) {
         const found = byCity.get(task.city) ?? [];
+        // OpenStreetMap can list hundreds of small shops and offices in a big city. Add the best-covered ones
+        // from every category first (website, phone, hours, address, photos first), and let local businesses go before chains.
         const ordered = selectOsmRecords(found, chains);
         let added = 0;
         let updated = 0;
@@ -630,6 +694,7 @@ async function runOsmTasks(
         ).run(message, nowIso(), new Date(Date.now() + backoffMs).toISOString(), nowIso(), task.id);
       }
       if (until) {
+        // Pause OpenStreetMap searches for a while so the shared public server can recover.
         setSetting('osm_pause_until', new Date(until).toISOString());
         break;
       }
@@ -667,6 +732,7 @@ async function runTownTasks(
     const pauseUntil = getSetting('osm_pause_until');
     if (pauseUntil && Date.parse(pauseUntil) > Date.now() - 5_000) {
       const waitMs = Date.parse(pauseUntil) - Date.now();
+      // manual runs for one town still respect the wait, but only the remaining time up to 20 seconds
       if (opts.city) await wait(Math.min(20_000, Math.max(0, waitMs)));
       if (!opts.city) return;
     }
@@ -745,6 +811,7 @@ export async function runIngestCycle(opts: { trigger: 'schedule' | 'manual'; pro
   db.prepare('INSERT INTO ingestion_runs (id, trigger, provider, status, started_at) VALUES (?, ?, ?, ?, ?)').run(runId, opts.trigger, provider, 'running', startedAt);
   const deadline = Date.now() + (opts.trigger === 'manual' ? 50_000 : 75_000);
   try {
+    // OpenStreetMap goes first so slow website pages cannot use up its turn.
     if (provider === 'all' || provider === 'osm') await runTownTasks('osm', summary, { ...opts, provider }, deadline, summary.errors);
     if (provider === 'all' || provider === 'websites') await runWebsiteScans(summary, opts, deadline, summary.errors);
     if (provider === 'all' || provider === 'google') await runTownTasks('google', summary, { ...opts, provider }, deadline, summary.errors);
@@ -760,6 +827,7 @@ export async function runIngestCycle(opts: { trigger: 'schedule' | 'manual'; pro
       summary.productsAdded, summary.productsUpdated, summary.dealsFound, summary.requests,
       summary.errors.length ? JSON.stringify(summary.errors.slice(0, 20)) : null, runId,
     );
+    // Keep the run log small.
     db.prepare("DELETE FROM ingestion_runs WHERE id NOT IN (SELECT id FROM ingestion_runs ORDER BY started_at DESC LIMIT 200)").run();
     cycleRunning = false;
   }
@@ -774,6 +842,10 @@ export function retryFailed(): number {
   setSetting('google_last_error', '');
   return tasks;
 }
+
+// ---------------------------------------------------------------------------
+// Status for the admin console
+// ---------------------------------------------------------------------------
 
 export function getIngestStatus() {
   const now = nowIso();
@@ -844,7 +916,7 @@ export function getIngestStatus() {
   }[]).map((row) => ({ provider: row.provider, city: row.city, category: row.category_slug === '*' ? 'All categories' : row.category_slug, error: row.last_error, attempts: row.attempts, at: row.updated_at }));
   const siteErrors = (db.prepare(
     "SELECT b.name, ws.last_error, ws.updated_at FROM website_scans ws JOIN businesses b ON b.id = ws.business_id WHERE ws.status = 'error' ORDER BY ws.updated_at DESC LIMIT 5",
-  ).all() as { name: string; last_error: string; updated_at: string }[]).map((row) => ({ provider: 'websites', city: row.name, category: 'Website scan', error: row.last_error, attempts: 0, at: row.updated_at }));
+  ).all() as { name: string; last_error: string; updated_at: string }[]).map((row) => ({ provider: 'websites', city: row.name, category: 'Website scan', error: row.last_error, attempts: row.attempts, at: row.updated_at }));
 
   const osm = tasksFor('osm');
   const google = tasksFor('google');
@@ -886,12 +958,46 @@ export function getIngestStatus() {
         usageToday: usageWebsites, dailyCap: capWebsites,
         total: eligibleSites, done: scanStatusRows.find((row) => row.status === 'done')?.count ?? 0,
         pending: dueSites, error: scanStatusRows.find((row) => row.status === 'error')?.count ?? 0,
-        estimatedCostTodayUsd: 0,
+        townsDone: 0, perDay: Math.max(1, capWebsites), estimatedCostTodayUsd: 0,
+        skipped: scanStatusRows.find((row) => row.status === 'skipped')?.count ?? 0,
       },
     ],
     totals,
-    errors: [...townErrors, ...siteErrors],
     recentRuns,
     recentBusinesses,
+    errors: [...siteErrors, ...townErrors].slice(0, 10),
   };
+}
+
+export type IngestStatus = ReturnType<typeof getIngestStatus>;
+
+// ---------------------------------------------------------------------------
+// Background scheduler
+// ---------------------------------------------------------------------------
+
+export function startIngestionScheduler(): void {
+  if (timer) return;
+  try {
+    ensureIngestionSetup();
+  } catch (err) {
+    console.error('[findit] Could not set up automatic updates:', err);
+  }
+  const tick = async () => {
+    try {
+      if (getSetting('auto_enabled') === '1' && !cycleRunning) {
+        const summary = await runIngestCycle({ trigger: 'schedule' });
+        if (summary.tasksDone || summary.tasksFailed) {
+          console.log(`[findit] Auto-update cycle: ${summary.tasksDone} done, ${summary.tasksFailed} failed, +${summary.businessesAdded} businesses, +${summary.productsAdded} products, ${summary.dealsFound} deals.`);
+        }
+      }
+    } catch (err) {
+      if (!(err instanceof HttpError && err.code === 'INGEST_BUSY')) console.error('[findit] Auto-update cycle failed:', err instanceof Error ? err.message : err);
+    } finally {
+      timer = setTimeout(() => void tick(), 20_000);
+      timer.unref?.();
+    }
+  };
+  timer = setTimeout(() => void tick(), 6_000);
+  timer.unref?.();
+  console.log('[findit] Automatic updates are on. OpenStreetMap and business websites run without keys. Google Maps turns on when GOOGLE_PLACES_API_KEY is set.');
 }
