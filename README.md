@@ -1,2 +1,3 @@
-# findit
-FindIt local discovery app
+# FindIt
+
+Local discovery app for South Africa.
