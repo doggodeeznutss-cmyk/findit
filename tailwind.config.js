@@ -22,7 +22,7 @@ export default {
       },
       boxShadow: {
         glow: '0 0 0 1px rgba(168,85,247,.25), 0 12px 50px -12px rgba(124,58,237,.55)',
-        'glow-sm': '0 0 24px -6px rgba(168,85,247,.45)',
+        'glow-sm': '0 24px -6px rgba(168,85,247,.45)',
         card: '0 18px 40px -24px rgba(0,0,0,.8)',
       },
       keyframes: {
