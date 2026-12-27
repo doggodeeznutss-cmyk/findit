@@ -67,7 +67,7 @@ export function Footer() {
 
       <div className="border-t border-white/[0.06]">
         <div className="container-x flex flex-col items-start justify-between gap-3 py-5 text-xs text-text-muted sm:flex-row sm:items-center">
-          <p>© {new Date().getFullYear()} FindIt. All rights reserved.</p>
+          <p>© {year} FindIt. All rights reserved.</p>
           <p className="text-right font-mono text-[10px] uppercase tracking-[0.16em]">Built in Benoni · For South Africa<br /><span className="normal-case tracking-normal text-text-muted/70">Town list from GeoNames (CC BY 4.0) and OpenDB · Business data from public sources</span></p>
         </div>
       </div>
