@@ -3,6 +3,7 @@ import { normalizePhone, normalizeUrl } from './common';
 
 export type DiscoveredPhoto = { ref: string; alt?: string };
 
+/** A business found on a public online source, before it is matched or saved. */
 export type DiscoveredBusiness = {
   provider: 'osm' | 'google';
   externalId: string;
@@ -34,12 +35,17 @@ export type TownTarget = { name: string; province: string; lat: number; lng: num
 
 const USER_AGENT = 'FindItBot/1.0 (South African local business directory; public business pages only)';
 
+// ---------------------------------------------------------------------------
+// OpenStreetMap (Overpass API) - free, no API key
+// ---------------------------------------------------------------------------
+
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
 ];
 
+/** OpenStreetMap's free Overpass servers ask heavy users to slow down. This error carries how long to wait. */
 export class OsmBusyError extends Error {
   retryAfterMs: number;
   constructor(message: string, retryAfterMs: number) {
@@ -111,6 +117,7 @@ function titleCase(value: string): string {
   return value.replace(/[_:]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
+/** Map OpenStreetMap tags to one of the FindIt categories. Returns null when it is not a business we list. */
 export function classifyOsm(tags: Record<string, string>): { slug: string; label: string } | null {
   const amenity = tags.amenity;
   const shop = tags.shop;
@@ -127,6 +134,7 @@ export function classifyOsm(tags: Record<string, string>): { slug: string; label
   if (amenity && ['car_wash', 'car_repair', 'fuelling_station', 'charging_station'].includes(amenity)) {
     return { slug: 'automotive', label: SERVICE_AMENITIES[amenity] ?? titleCase(amenity) };
   }
+  // Public schools are not businesses, so only private education businesses and colleges are listed.
   if (amenity && ['college', 'language_school', 'music_school', 'kindergarten', 'childcare', 'university'].includes(amenity)) {
     return { slug: 'education-tutors', label: amenity === 'college' ? 'College' : amenity === 'university' ? 'University' : titleCase(amenity) };
   }
@@ -154,6 +162,7 @@ export function classifyOsm(tags: Record<string, string>): { slug: string; label
 
   if (office) {
     if (office === 'employment_agency') return { slug: 'jobs-opportunities', label: 'Recruitment agency' };
+    // office=educational_institution is almost always a school classroom or school office mapped as a building, not a business.
     if (['government', 'diplomatic', 'political_party', 'religion', 'religious', 'charity', 'association', 'foundation', 'ngo', 'quango', 'union', 'coworking', 'educational_institution'].includes(office)) return null;
     const labels: Record<string, string> = {
       company: 'Company office', estate_agent: 'Estate agency', insurance: 'Insurance broker', lawyer: 'Law firm',
@@ -202,6 +211,10 @@ export function classifyOsm(tags: Record<string, string>): { slug: string; label
   return null;
 }
 
+/**
+ * OpenStreetMap's image tag sometimes holds placeholder or page links instead of a picture file.
+ * Keep only links that point to an actual image. Wikimedia Commons file pages are turned into direct links.
+ */
 export function normalizeOsmImage(raw: string | null | undefined): string | null {
   if (!raw || !/^https?:\/\//i.test(raw)) return null;
   let value = raw.trim();
@@ -218,6 +231,7 @@ export function normalizeOsmImage(raw: string | null | undefined): string | null
   }
 }
 
+/** Parse simple OpenStreetMap opening_hours values. Returns Monday..Sunday ranges, or null when unsure. */
 export function parseOsmOpeningHours(raw?: string): (string | null)[] | null {
   if (!raw || raw.length > 300) return null;
   const text = raw.trim();
@@ -277,6 +291,7 @@ function pick(values: (string | undefined)[]): string | null {
 
 export type OsmQueryTarget = { lat: number; lng: number; radiusM: number };
 
+/** One Overpass request for one or more towns. Each town adds its own small search area. */
 export function buildOsmBatchQuery(targets: OsmQueryTarget[], outLimit = 600): string {
   const amenities = 'restaurant|cafe|fast_food|food_court|bar|pub|ice_cream|bistro|pharmacy|clinic|dentist|doctors|veterinary|hospital|car_wash|car_repair|fuelling_station|charging_station|driving_school|school|college|language_school|music_school|kindergarten|childcare|university|cinema|nightclub|events_venue|conference_centre|exhibition_centre|community_centre|marketplace|spa|bank|bureau_de_change|funeral_directors|internet_cafe|photo';
   const offices = 'company|estate_agent|insurance|lawyer|accountant|tax_advisor|employment_agency|travel_agent|financial|it|consulting|advertising_agency|architect|engineer|surveyor|real_estate|research|telecommunication|newspaper|publisher|graphic_design|photographer|security|notary|energy_supplier|water_utility';
@@ -312,12 +327,14 @@ type OverpassElement = {
 export type OsmTownRequest = { town: TownTarget; radiusM?: number };
 export type OsmTownResult = { town: TownTarget; found: DiscoveredBusiness[] };
 
+/** Approximate distance in km between two points. Good enough to group nearby towns. */
 export function distanceKm(aLat: number, aLng: number, bLat: number, bLng: number): number {
   const dLat = (aLat - bLat) * 111;
   const dLng = (aLng - bLng) * 111 * Math.cos(((aLat + bLat) / 2 * Math.PI) / 180);
   return Math.sqrt(dLat * dLat + dLng * dLng);
 }
 
+/** Use an address town name only when its map pin is close to that town; otherwise use the town closest to the pin. */
 function resolveCity(lat: number, lng: number, addrCity?: string | null): { name: string; province: string } {
   const cityMatch = addrCity ? findCity(addrCity) : undefined;
   const nearest = nearestCity(lat, lng);
@@ -332,6 +349,8 @@ export async function discoverOsm(town: TownTarget, radiusM = OSM_RADIUS_M): Pro
   return result?.found ?? [];
 }
 
+/** Search several towns with one polite Overpass request. Each business goes to the closest town in the group. */
+/** True when an OpenStreetMap name looks like a real business name, not a placeholder such as "(delete)" or "12". */
 function isLikelyBusinessName(name: string): boolean {
   if (name.length < 2) return false;
   if (/^\d+$/.test(name)) return false;
@@ -362,11 +381,12 @@ export async function discoverOsmBatch(requests: OsmTownRequest[]): Promise<OsmT
         break;
       }
       if (res.status === 429 || res.status === 504 || res.status === 502 || res.status === 503) {
+        // Too many requests or the server is overloaded. Back off politely instead of hammering it.
         const wait = res.status === 429 ? 30 * 60_000 : 10 * 60_000;
         if (!busyMessage || wait > busyWait) {
           busyMessage = res.status === 429
             ? 'OpenStreetMap asked us to slow down (too many requests). The queue will continue after a short wait.'
-            : `OpenStreetMap is busy right now (HTTP ${res.status}). The queue will try again shortly.`;
+            : `OpenStreetMap is busy right now (HTTP ${res.status}). The queue will continue shortly.`;
           busyWait = wait;
         }
         continue;
@@ -389,6 +409,7 @@ export async function discoverOsmBatch(requests: OsmTownRequest[]): Promise<OsmT
     const cleanName = tags?.name?.trim() ?? '';
     if (!tags || !isLikelyBusinessName(cleanName)) continue;
     if (tags.abandoned || tags.disused || tags.end_date || tags.shop === 'vacant' || tags.shop === 'no') continue;
+    // A building outline that only carries an office tag is usually a room, not a business.
     if (tags.building && tags.office && !tags.amenity && !tags.shop && !tags.craft && !tags.tourism && !tags.leisure && !tags.healthcare) continue;
     const lat = element.lat ?? element.center?.lat;
     const lng = element.lon ?? element.center?.lon;
@@ -399,6 +420,7 @@ export async function discoverOsmBatch(requests: OsmTownRequest[]): Promise<OsmT
     if (seen.has(externalId)) continue;
     seen.add(externalId);
 
+    // The business belongs to the town in this group whose search area is closest to its map pin.
     let bucket = buckets[0];
     let bucketDistance = Number.POSITIVE_INFINITY;
     for (const candidate of buckets) {
@@ -409,6 +431,9 @@ export async function discoverOsmBatch(requests: OsmTownRequest[]): Promise<OsmT
       }
     }
 
+    // Use the town named on the business only when its map pin is close to that town; otherwise use the town closest to the pin.
+    // A town with the same name in another province (for example Chatsworth in the Western Cape) must not take a business
+    // that sits in KwaZulu-Natal.
     const addrCity = tags['addr:city'] || tags['addr:town'];
     const resolved = resolveCity(lat, lng, addrCity);
     const city = resolved.name;
@@ -464,6 +489,10 @@ export async function discoverOsmBatch(requests: OsmTownRequest[]): Promise<OsmT
   return buckets;
 }
 
+// ---------------------------------------------------------------------------
+// Google Maps Platform (Places API - New) - paid, needs GOOGLE_PLACES_API_KEY
+// ---------------------------------------------------------------------------
+
 export const GOOGLE_CATEGORY_QUERIES: Record<string, string> = {
   'restaurants-food': 'restaurants and takeaways',
   shopping: 'shops and stores',
@@ -513,6 +542,7 @@ function googleHours(periods?: { open?: { day?: number; hour?: number; minute?: 
   const result: (string | null)[] = Array(7).fill(null);
   const fmt = (hour = 0, minute = 0) => `${String(hour % 24).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
   for (const period of periods) {
+    // Google uses 0 = Sunday. Our arrays run Monday (0) to Sunday (6).
     if (period.open?.day === undefined) continue;
     const dayIndex = (period.open.day + 6) % 7;
     if (!period.close) continue;
@@ -601,6 +631,7 @@ export async function discoverGoogle(town: TownTarget, categorySlug: string): Pr
   return found;
 }
 
+/** Download a Google Maps place photo. The photo reference is checked so only photo names are accepted. */
 export async function fetchGooglePhoto(ref: string): Promise<{ buffer: Buffer; contentType: string } | null> {
   const key = googleApiKey();
   if (!key) return null;
