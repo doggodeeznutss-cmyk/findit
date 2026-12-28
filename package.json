@@ -6,10 +6,10 @@
   "description": "FindIt — local discovery and search for South Africa",
   "scripts": {
     "dev": "concurrently -k -n api,web -c magenta,cyan \"tsx watch server/index.ts\" \"vite\"",
-    "build": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json && vite build",
+    "build": "vite build && esbuild server/index.ts --bundle --platform=node --format=esm --packages=external --outfile=server-dist/index.js",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
-    "start": "npm run build && NODE_ENV=production tsx server/index.ts",
-    "preview": "NODE_ENV=production tsx server/index.ts"
+    "start": "NODE_ENV=production node server-dist/index.js",
+    "preview": "NODE_ENV=production node --import tsx server/index.ts"
   },
   "dependencies": {
     "@fontsource/inter": "^5.1.1",
@@ -30,7 +30,15 @@
     "react-leaflet": "^4.2.1",
     "react-router-dom": "^6.28.1",
     "recharts": "^2.15.0",
-    "zod": "^3.24.1"
+    "zod": "^3.24.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "esbuild": "^0.28.2",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",
@@ -41,13 +49,6 @@
     "@types/node": "^22.10.2",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
-    "@vitejs/plugin-react": "^4.3.4",
-    "autoprefixer": "^10.4.20",
-    "concurrently": "^9.1.2",
-    "postcss": "^8.4.49",
-    "tailwindcss": "^3.4.17",
-    "tsx": "^4.19.2",
-    "typescript": "^5.7.2",
-    "vite": "^6.0.7"
+    "concurrently": "^9.1.2"
   }
 }

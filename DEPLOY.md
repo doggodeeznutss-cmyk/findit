@@ -6,17 +6,16 @@
 3. Link your Git repository (or upload the project files).
 
 ## 2. Build and start
-The app builds the front end on start. The start command is already set in `package.json`:
+`package.json` is ready for noconfig.app. noconfig runs the `build` script first (Vite for the front end, esbuild bundles the server to `server-dist/index.js`), then the `start` script:
 ```
-npm start
+NODE_ENV=production node server-dist/index.js
 ```
-This runs `npm run build` and then starts the server in production mode.
+The start script does not build again, and the server runs on plain Node without a TypeScript loader. That keeps it inside the 256 MB free memory limit.
 
 ## 3. Persist the database and uploads
 Set these environment variables in the app settings:
-- `DATABASE_PATH=/app/.data/findit.db`
-- `UPLOAD_DIR=/app/.data/uploads`
-- `NODE_ENV=production`
+- `DATABASE_PATH=.data/findit.db`
+- `UPLOAD_DIR=.data/uploads`
 - `APP_URL=https://your-app-url`
 - `ADMIN_PASSWORD=your-strong-password`
 
